@@ -49,9 +49,19 @@ function redact(buf) {
     if (p === 115 || p === 112) start = a - 1;            // sk_ / pk_
     else if (p === 102 && a > 1 && buf[a - 2] === 109) start = a - 2; // mfk_
     if (start < 0) { pos = u + 1; continue; }
-    let end = u + 1;
+    // Need 12+ key characters after '_': check the first twelve
+    // outright, then scan the rest of the run.
+    let end = u + 13;
+    if (end > len ||
+        !(t[buf[u + 1]] & 1) || !(t[buf[u + 2]] & 1) ||
+        !(t[buf[u + 3]] & 1) || !(t[buf[u + 4]] & 1) ||
+        !(t[buf[u + 5]] & 1) || !(t[buf[u + 6]] & 1) ||
+        !(t[buf[u + 7]] & 1) || !(t[buf[u + 8]] & 1) ||
+        !(t[buf[u + 9]] & 1) || !(t[buf[u + 10]] & 1) ||
+        !(t[buf[u + 11]] & 1) || !(t[buf[u + 12]] & 1)) {
+      pos = u + 1; continue;
+    }
     while (end < len && (t[buf[end]] & 1)) end++;
-    if (end - u < 13) { pos = u + 1; continue; } // need 12+ after '_'
     ks.push(start, end);
     pos = end;
   }

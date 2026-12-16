@@ -30,24 +30,27 @@ for (let c = 0; c < 256; c++) {
 }
 
 // Pass 1: /(sk|pk|mfk)_[A-Za-z0-9_-]{12,}/g -> [KEY], compacted in place.
-// Every match holds 'k_' one or two bytes in, so anchor on that. A match
-// is shorter than the text it replaces, and bytes past the match end are
-// never touched, so later anchors still see the original text.
-const K_ = Buffer.from('k_');
+// Every match holds 'k_' one or two bytes in; anchoring on the '_' byte
+// and checking the 'k' before it is cheaper than a two-byte needle
+// search. A match is shorter than the text it replaces, and bytes past
+// the match end are never touched, so later anchors still see the
+// original text.
 let len = buf.length;
 {
   let pos = 0, last = 0, w = 0;
   while (true) {
-    const a = buf.indexOf(K_, pos);
-    if (a < 0 || a >= len) break;
+    const u = buf.indexOf(95, pos); // '_'
+    if (u < 0 || u >= len) break;
+    const a = u - 1;
+    if (a < 0 || buf[a] !== 107) { pos = u + 1; continue; } // need 'k_'
     let start = -1;
     const p = a > 0 ? buf[a - 1] : 0;
     if (p === 115 || p === 112) start = a - 1;            // sk_ / pk_
     else if (p === 102 && a > 1 && buf[a - 2] === 109) start = a - 2; // mfk_
-    if (start < 0) { pos = a + 1; continue; }
-    let end = a + 2;
+    if (start < 0) { pos = u + 1; continue; }
+    let end = u + 1;
     while (end < len && (T[buf[end]] & 1)) end++;
-    if (end - a < 14) { pos = a + 1; continue; } // need 12+ after 'k_'
+    if (end - u < 13) { pos = u + 1; continue; } // need 12+ after '_'
     if (start > last) { buf.copy(buf, w, last, start); w += start - last; }
     buf[w++] = 91; buf[w++] = 75; buf[w++] = 69; buf[w++] = 89; buf[w++] = 93;
     last = end; pos = end;
@@ -93,12 +96,14 @@ let outLen = 0;
 
 // Pass 3: /\b\d{4}(?:[- ]?\d{4}){3}\b/g -> [CARD], compacted in place in
 // the email pass's buffer. The latin1 view keeps offsets byte-exact.
+// Spelling each \d{4} out as \d\d\d\d runs measurably faster in V8's
+// regex engine than the counted repetition, for the same matches.
 {
   const s = out.toString('latin1', 0, outLen);
-  const re = /\b\d{4}(?:[- ]?\d{4}){3}\b/g;
+  const re = /\b\d\d\d\d[- ]?\d\d\d\d[- ]?\d\d\d\d[- ]?\d\d\d\d\b/g;
   let last = 0, w = 0, m;
   while ((m = re.exec(s)) !== null) {
-    const start = m.index, end = start + m[0].length;
+    const start = m.index, end = re.lastIndex;
     if (start > last) { out.copy(out, w, last, start); w += start - last; }
     out[w++] = 91; out[w++] = 67; out[w++] = 65; out[w++] = 82; out[w++] = 68; out[w++] = 93;
     last = end;

@@ -4,9 +4,9 @@
 // The three patterns name only ASCII characters, so the log is treated as
 // raw bytes: non-ASCII UTF-8 bytes pass through unchanged and can never
 // be part of a match. Keys and emails are found by anchoring on a rare
-// byte ('k_' / '@') with Buffer.indexOf and checking only the
+// byte ('_' / '@') with Buffer.indexOf and checking only the
 // neighbourhood, which is far cheaper than a regex scan that tries every
-// word. Cards keep the brief's exact regex, run on a latin1 view of the
+// word. Cards keep the brief's exact regex, run on a binary view of the
 // bytes (one byte = one char, so match offsets are byte offsets).
 import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
 
@@ -14,6 +14,7 @@ const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 const name = readdirSync(inDir)[0];
 const buf = readFileSync(inDir + '/' + name);
+const len = buf.length;
 
 // Character classes as bit flags in one table: 1 = key body
 // [A-Za-z0-9_-], 2 = email local [A-Za-z0-9._%+-], 4 = email domain
@@ -29,15 +30,20 @@ for (let c = 0; c < 256; c++) {
   if (letter) T[c] |= 8;
 }
 
-// Pass 1: /(sk|pk|mfk)_[A-Za-z0-9_-]{12,}/g -> [KEY], compacted in place.
-// Every match holds 'k_' one or two bytes in; anchoring on the '_' byte
-// and checking the 'k' before it is cheaper than a two-byte needle
-// search. A match is shorter than the text it replaces, and bytes past
-// the match end are never touched, so later anchors still see the
-// original text.
-let len = buf.length;
+// Pass 1+2, merged. First find every key match span
+// /(sk|pk|mfk)_[A-Za-z0-9_-]{12,}/g without copying: every match holds
+// 'k_' one or two bytes in, so anchor on the '_' byte and check the 'k'
+// before it. Then email-scan the original bytes for
+// /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g with each key span
+// acting as the [KEY] token it becomes in the brief's order: it bounds
+// the local part on the left (the ']' is no local character) and caps
+// the domain run on the right (the '[' is no domain character). An
+// email match can therefore never cross a key span, and both
+// replacements are emitted in a single copy pass. '[EMAIL]' can be one
+// byte longer than the shortest match, so the output buffer has slack.
+const ks = [], ke = [];
 {
-  let pos = 0, last = 0, w = 0;
+  let pos = 0;
   while (true) {
     const u = buf.indexOf(95, pos); // '_'
     if (u < 0 || u >= len) break;
@@ -51,55 +57,60 @@ let len = buf.length;
     let end = u + 1;
     while (end < len && (T[buf[end]] & 1)) end++;
     if (end - u < 13) { pos = u + 1; continue; } // need 12+ after '_'
-    if (start > last) { buf.copy(buf, w, last, start); w += start - last; }
-    buf[w++] = 91; buf[w++] = 75; buf[w++] = 69; buf[w++] = 89; buf[w++] = 93;
-    last = end; pos = end;
+    ks.push(start); ke.push(end);
+    pos = end;
   }
-  if (last < len) { buf.copy(buf, w, last, len); w += len - last; }
-  len = w;
 }
-
-// Pass 2: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g -> [EMAIL].
-// Anchor on '@'. The local part is the maximal run of local characters
-// before it (not crossing the previous match); the domain part takes the
-// rightmost dot in the domain run that is followed by two letters, then
-// the whole letter run after it -- exactly what the greedy regex with
-// backtracking settles on. '[EMAIL]' can be one byte longer than the
-// shortest match, so this pass writes to a fresh buffer with slack.
 const out = Buffer.allocUnsafe(len + (len >> 3) + 64);
 let outLen = 0;
 {
-  let pos = 0, last = 0, w = 0, bound = 0;
+  let pos = 0, last = 0, w = 0, ki = 0, kb = 0, boundKey = 0, bound = 0;
   while (true) {
-    const at = buf.indexOf(64, pos);
+    const at = buf.indexOf(64, pos); // '@'
     if (at < 0 || at >= len) break;
+    while (kb < ks.length && ke[kb] <= at) { boundKey = ke[kb]; kb++; }
+    const cap = kb < ks.length ? ks[kb] : len;
     let ls = at;
-    while (ls > bound && (T[buf[ls - 1]] & 2)) ls--;
+    const lo = bound > boundKey ? bound : boundKey;
+    while (ls > lo && (T[buf[ls - 1]] & 2)) ls--;
     if (ls === at) { pos = at + 1; continue; }
+    // Domain: the rightmost dot in the domain run that is followed by
+    // two letters, then the whole letter run after it -- exactly what
+    // the greedy regex with backtracking settles on.
     let i = at + 1, lastDot = -1;
-    while (i < len && (T[buf[i]] & 4)) {
-      if (buf[i] === 46 && i > at + 1 && i + 2 < len &&
+    while (i < cap && (T[buf[i]] & 4)) {
+      if (buf[i] === 46 && i > at + 1 && i + 2 < cap &&
           (T[buf[i + 1]] & 8) && (T[buf[i + 2]] & 8)) lastDot = i;
       i++;
     }
     if (lastDot < 0) { pos = at + 1; continue; }
     let end = lastDot + 1;
-    while (end < len && (T[buf[end]] & 8)) end++;
+    while (end < cap && (T[buf[end]] & 8)) end++;
+    while (ki < ks.length && ks[ki] < ls) {
+      if (ks[ki] > last) { buf.copy(out, w, last, ks[ki]); w += ks[ki] - last; }
+      out[w++] = 91; out[w++] = 75; out[w++] = 69; out[w++] = 89; out[w++] = 93;
+      last = ke[ki]; ki++;
+    }
     if (ls > last) { buf.copy(out, w, last, ls); w += ls - last; }
     out[w++] = 91; out[w++] = 69; out[w++] = 77; out[w++] = 65;
     out[w++] = 73; out[w++] = 76; out[w++] = 93;
     last = end; pos = end; bound = end;
   }
-  if (last < len) { buf.copy(out, w, last, len); w += len - last; }
+  while (ki < ks.length) {
+    if (ks[ki] > last) { buf.copy(out, w, last, ks[ki]); w += ks[ki] - last; }
+    out[w++] = 91; out[w++] = 75; out[w++] = 69; out[w++] = 89; out[w++] = 93;
+    last = ke[ki]; ki++;
+  }
+  if (len > last) { buf.copy(out, w, last, len); w += len - last; }
   outLen = w;
 }
 
 // Pass 3: /\b\d{4}(?:[- ]?\d{4}){3}\b/g -> [CARD], compacted in place in
-// the email pass's buffer. The latin1 view keeps offsets byte-exact.
+// the merged pass's buffer. The binary view keeps offsets byte-exact.
 // Spelling each \d{4} out as \d\d\d\d runs measurably faster in V8's
 // regex engine than the counted repetition, for the same matches.
 {
-  const s = out.toString('latin1', 0, outLen);
+  const s = out.toString('binary', 0, outLen);
   const re = /\b\d\d\d\d[- ]?\d\d\d\d[- ]?\d\d\d\d[- ]?\d\d\d\d\b/g;
   let last = 0, w = 0, m;
   while ((m = re.exec(s)) !== null) {

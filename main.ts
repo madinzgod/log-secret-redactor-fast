@@ -10,8 +10,9 @@
 // bytes (one byte = one char, so match offsets are byte offsets).
 import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
 
-const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
-const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+const env = process.env;
+const inDir = env.MAKEFUN_INPUT_DIR || '/input';
+const outDir = env.MAKEFUN_OUTPUT_DIR || '/output';
 const name = readdirSync(inDir)[0];
 const buf = readFileSync(inDir + '/' + name);
 const len = buf.length;
@@ -21,14 +22,14 @@ const len = buf.length;
 // [A-Za-z0-9.-], 8 = letter [A-Za-z]. A table lookup per byte beats a
 // chain of range checks in the scanning loops.
 const T = new Uint8Array(256);
-for (let c = 0; c < 256; c++) {
-  const letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
-  const digit = c >= 48 && c <= 57;
-  if (letter || digit || c === 95 || c === 45) T[c] |= 1;
-  if (letter || digit || c === 46 || c === 95 || c === 37 || c === 43 || c === 45) T[c] |= 2;
-  if (letter || digit || c === 46 || c === 45) T[c] |= 4;
-  if (letter) T[c] |= 8;
-}
+for (let c = 65; c <= 90; c++) T[c] = 15;   // A-Z: key+local+domain+letter
+for (let c = 97; c <= 122; c++) T[c] = 15;  // a-z
+for (let c = 48; c <= 57; c++) T[c] = 7;    // 0-9: key+local+domain
+T[95] = 3;  // '_' key+local
+T[45] = 7;  // '-' key+local+domain
+T[46] = 6;  // '.' local+domain
+T[37] = 2;  // '%' local
+T[43] = 2;  // '+' local
 
 // Pass 1+2, merged. First find every key match span
 // /(sk|pk|mfk)_[A-Za-z0-9_-]{12,}/g without copying: every match holds
@@ -41,7 +42,7 @@ for (let c = 0; c < 256; c++) {
 // email match can therefore never cross a key span, and both
 // replacements are emitted in a single copy pass. '[EMAIL]' can be one
 // byte longer than the shortest match, so the output buffer has slack.
-const ks = [], ke = [];
+const ks = []; // key spans interleaved: start, end, start, end, ...
 {
   let pos = 0;
   while (true) {
@@ -57,7 +58,7 @@ const ks = [], ke = [];
     let end = u + 1;
     while (end < len && (T[buf[end]] & 1)) end++;
     if (end - u < 13) { pos = u + 1; continue; } // need 12+ after '_'
-    ks.push(start); ke.push(end);
+    ks.push(start, end);
     pos = end;
   }
 }
@@ -68,7 +69,7 @@ let outLen = 0;
   while (true) {
     const at = buf.indexOf(64, pos); // '@'
     if (at < 0 || at >= len) break;
-    while (kb < ks.length && ke[kb] <= at) { boundKey = ke[kb]; kb++; }
+    while (kb < ks.length && ks[kb + 1] <= at) { boundKey = ks[kb + 1]; kb += 2; }
     const cap = kb < ks.length ? ks[kb] : len;
     let ls = at;
     const lo = bound > boundKey ? bound : boundKey;
@@ -89,7 +90,7 @@ let outLen = 0;
     while (ki < ks.length && ks[ki] < ls) {
       if (ks[ki] > last) { buf.copy(out, w, last, ks[ki]); w += ks[ki] - last; }
       out[w++] = 91; out[w++] = 75; out[w++] = 69; out[w++] = 89; out[w++] = 93;
-      last = ke[ki]; ki++;
+      last = ks[ki + 1]; ki += 2;
     }
     if (ls > last) { buf.copy(out, w, last, ls); w += ls - last; }
     out[w++] = 91; out[w++] = 69; out[w++] = 77; out[w++] = 65;
@@ -99,7 +100,7 @@ let outLen = 0;
   while (ki < ks.length) {
     if (ks[ki] > last) { buf.copy(out, w, last, ks[ki]); w += ks[ki] - last; }
     out[w++] = 91; out[w++] = 75; out[w++] = 69; out[w++] = 89; out[w++] = 93;
-    last = ke[ki]; ki++;
+    last = ks[ki + 1]; ki += 2;
   }
   if (len > last) { buf.copy(out, w, last, len); w += len - last; }
   outLen = w;
@@ -111,7 +112,7 @@ let outLen = 0;
 // regex engine than the counted repetition, for the same matches.
 {
   const s = out.toString('binary', 0, outLen);
-  const re = /\b\d\d\d\d[- ]?\d\d\d\d[- ]?\d\d\d\d[- ]?\d\d\d\d\b/g;
+  const re = /\b[0-9][0-9][0-9][0-9][- ]?[0-9][0-9][0-9][0-9][- ]?[0-9][0-9][0-9][0-9][- ]?[0-9][0-9][0-9][0-9]\b/g;
   let last = 0, w = 0, m;
   while ((m = re.exec(s)) !== null) {
     const start = m.index, end = re.lastIndex;

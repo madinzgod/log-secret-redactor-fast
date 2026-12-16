@@ -10,13 +10,6 @@
 // bytes (one byte = one char, so match offsets are byte offsets).
 import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
 
-const env = process.env;
-const inDir = env.MAKEFUN_INPUT_DIR || '/input';
-const outDir = env.MAKEFUN_OUTPUT_DIR || '/output';
-const name = readdirSync(inDir)[0];
-const buf = readFileSync(inDir + '/' + name);
-const len = buf.length;
-
 // Character classes as bit flags in one table: 1 = key body
 // [A-Za-z0-9_-], 2 = email local [A-Za-z0-9._%+-], 4 = email domain
 // [A-Za-z0-9.-], 8 = letter [A-Za-z]. A table lookup per byte beats a
@@ -31,19 +24,20 @@ T[46] = 6;  // '.' local+domain
 T[37] = 2;  // '%' local
 T[43] = 2;  // '+' local
 
-// Pass 1+2, merged. First find every key match span
-// /(sk|pk|mfk)_[A-Za-z0-9_-]{12,}/g without copying: every match holds
-// 'k_' one or two bytes in, so anchor on the '_' byte and check the 'k'
-// before it. Then email-scan the original bytes for
-// /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g with each key span
-// acting as the [KEY] token it becomes in the brief's order: it bounds
-// the local part on the left (the ']' is no local character) and caps
-// the domain run on the right (the '[' is no domain character). An
-// email match can therefore never cross a key span, and both
-// replacements are emitted in a single copy pass. '[EMAIL]' can be one
-// byte longer than the shortest match, so the output buffer has slack.
-const ks = []; // key spans interleaved: start, end, start, end, ...
-{
+function redact(buf) {
+  const len = buf.length, t = T;
+  // Pass 1+2, merged. First find every key match span
+  // /(sk|pk|mfk)_[A-Za-z0-9_-]{12,}/g without copying: every match holds
+  // 'k_' one or two bytes in, so anchor on the '_' byte and check the
+  // 'k' before it. Then email-scan the original bytes for
+  // /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g with each key span
+  // acting as the [KEY] token it becomes in the brief's order: it bounds
+  // the local part on the left (the ']' is no local character) and caps
+  // the domain run on the right (the '[' is no domain character). An
+  // email match can therefore never cross a key span, and both
+  // replacements are emitted in a single copy pass. '[EMAIL]' can be one
+  // byte longer than the shortest match, so the output buffer has slack.
+  const ks = []; // key spans interleaved: start, end, start, end, ...
   let pos = 0;
   while (true) {
     const u = buf.indexOf(95, pos); // '_'
@@ -56,16 +50,14 @@ const ks = []; // key spans interleaved: start, end, start, end, ...
     else if (p === 102 && a > 1 && buf[a - 2] === 109) start = a - 2; // mfk_
     if (start < 0) { pos = u + 1; continue; }
     let end = u + 1;
-    while (end < len && (T[buf[end]] & 1)) end++;
+    while (end < len && (t[buf[end]] & 1)) end++;
     if (end - u < 13) { pos = u + 1; continue; } // need 12+ after '_'
     ks.push(start, end);
     pos = end;
   }
-}
-const out = Buffer.allocUnsafe(len + (len >> 3) + 64);
-let outLen = 0;
-{
-  let pos = 0, last = 0, w = 0, ki = 0, kb = 0, boundKey = 0, bound = 0;
+  const out = Buffer.allocUnsafe(len + (len >> 3) + 64);
+  let last = 0, w = 0, ki = 0, kb = 0, boundKey = 0, bound = 0;
+  pos = 0;
   while (true) {
     const at = buf.indexOf(64, pos); // '@'
     if (at < 0 || at >= len) break;
@@ -73,20 +65,20 @@ let outLen = 0;
     const cap = kb < ks.length ? ks[kb] : len;
     let ls = at;
     const lo = bound > boundKey ? bound : boundKey;
-    while (ls > lo && (T[buf[ls - 1]] & 2)) ls--;
+    while (ls > lo && (t[buf[ls - 1]] & 2)) ls--;
     if (ls === at) { pos = at + 1; continue; }
     // Domain: the rightmost dot in the domain run that is followed by
     // two letters, then the whole letter run after it -- exactly what
     // the greedy regex with backtracking settles on.
     let i = at + 1, lastDot = -1;
-    while (i < cap && (T[buf[i]] & 4)) {
+    while (i < cap && (t[buf[i]] & 4)) {
       if (buf[i] === 46 && i > at + 1 && i + 2 < cap &&
-          (T[buf[i + 1]] & 8) && (T[buf[i + 2]] & 8)) lastDot = i;
+          (t[buf[i + 1]] & 8) && (t[buf[i + 2]] & 8)) lastDot = i;
       i++;
     }
     if (lastDot < 0) { pos = at + 1; continue; }
     let end = lastDot + 1;
-    while (end < cap && (T[buf[end]] & 8)) end++;
+    while (end < cap && (t[buf[end]] & 8)) end++;
     while (ki < ks.length && ks[ki] < ls) {
       if (ks[ki] > last) { buf.copy(out, w, last, ks[ki]); w += ks[ki] - last; }
       out[w++] = 91; out[w++] = 75; out[w++] = 69; out[w++] = 89; out[w++] = 93;
@@ -103,25 +95,29 @@ let outLen = 0;
     last = ks[ki + 1]; ki += 2;
   }
   if (len > last) { buf.copy(out, w, last, len); w += len - last; }
-  outLen = w;
-}
 
-// Pass 3: /\b\d{4}(?:[- ]?\d{4}){3}\b/g -> [CARD], compacted in place in
-// the merged pass's buffer. The binary view keeps offsets byte-exact.
-// Spelling each \d{4} out as \d\d\d\d runs measurably faster in V8's
-// regex engine than the counted repetition, for the same matches.
-{
-  const s = out.toString('binary', 0, outLen);
+  // Pass 3: /\b\d{4}(?:[- ]?\d{4}){3}\b/g -> [CARD], compacted in place
+  // in the merged pass's buffer. The binary view keeps offsets
+  // byte-exact. Spelling each \d{4} out as [0-9][0-9][0-9][0-9] runs
+  // measurably faster in V8's regex engine than the counted repetition,
+  // for the same matches.
+  const s = out.toString('binary', 0, w);
   const re = /\b[0-9][0-9][0-9][0-9][- ]?[0-9][0-9][0-9][0-9][- ]?[0-9][0-9][0-9][0-9][- ]?[0-9][0-9][0-9][0-9]\b/g;
-  let last = 0, w = 0, m;
+  last = 0;
+  let cw = 0, m;
   while ((m = re.exec(s)) !== null) {
     const start = m.index, end = re.lastIndex;
-    if (start > last) { out.copy(out, w, last, start); w += start - last; }
-    out[w++] = 91; out[w++] = 67; out[w++] = 65; out[w++] = 82; out[w++] = 68; out[w++] = 93;
+    if (start > last) { out.copy(out, cw, last, start); cw += start - last; }
+    out[cw++] = 91; out[cw++] = 67; out[cw++] = 65; out[cw++] = 82; out[cw++] = 68; out[cw++] = 93;
     last = end;
   }
-  if (last < outLen) { out.copy(out, w, last, outLen); w += outLen - last; }
-  outLen = w;
+  if (last < w) { out.copy(out, cw, last, w); cw += w - last; }
+  return out.subarray(0, cw);
 }
 
-writeFileSync(outDir + '/' + name.slice(0, -3) + '.out', out.subarray(0, outLen));
+const env = process.env;
+const inDir = env.MAKEFUN_INPUT_DIR || '/input';
+const outDir = env.MAKEFUN_OUTPUT_DIR || '/output';
+const name = readdirSync(inDir)[0];
+writeFileSync(outDir + '/' + name.slice(0, -3) + '.out',
+  redact(readFileSync(inDir + '/' + name)));

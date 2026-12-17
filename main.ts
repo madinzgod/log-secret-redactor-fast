@@ -6,8 +6,8 @@
 // be part of a match. Keys and emails are found by anchoring on a rare
 // byte ('_' / '@') with Buffer.indexOf and checking only the
 // neighbourhood, which is far cheaper than a regex scan that tries every
-// word. Cards keep the brief's exact regex, run on a binary view of the
-// bytes (one byte = one char, so match offsets are byte offsets).
+// word. Cards keep the brief's exact regex, run on a binary view of
+// the bytes (one byte = one char, so match offsets are byte offsets).
 import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
 
 // Character classes as bit flags in one table: 1 = key body
@@ -36,7 +36,10 @@ function redact(buf) {
   // the domain run on the right (the '[' is no domain character). An
   // email match can therefore never cross a key span, and both
   // replacements are emitted in a single copy pass. '[EMAIL]' can be one
-  // byte longer than the shortest match, so the output buffer has slack.
+  // byte longer than the shortest match, so the output buffer starts
+  // with a sixteenth of slack (allocating the full worst case costs
+  // measurable page touches) and grows only if a log of nothing but
+  // shortest emails ever fills it.
   const ks = []; // key spans interleaved: start, end, start, end, ...
   let pos = 0;
   while (true) {
@@ -65,8 +68,16 @@ function redact(buf) {
     ks.push(start, end);
     pos = end;
   }
-  const out = Buffer.allocUnsafe(len + (len >> 3) + 64);
+  let out = Buffer.allocUnsafe(len + (len >> 4) + 64);
   let last = 0, w = 0, ki = 0, kb = 0, boundKey = 0, bound = 0;
+  // Grow the output buffer if the next segment plus token would fill it.
+  const ensure = (need) => {
+    if (w + need > out.length) {
+      const bigger = Buffer.allocUnsafe(out.length * 2 + need + 64);
+      out.copy(bigger, 0, 0, w);
+      out = bigger;
+    }
+  };
   pos = 0;
   while (true) {
     const at = buf.indexOf(64, pos); // '@'
@@ -90,20 +101,24 @@ function redact(buf) {
     let end = lastDot + 1;
     while (end < cap && (t[buf[end]] & 8)) end++;
     while (ki < ks.length && ks[ki] < ls) {
+      ensure(ks[ki] - last + 5);
       if (ks[ki] > last) { buf.copy(out, w, last, ks[ki]); w += ks[ki] - last; }
       out[w++] = 91; out[w++] = 75; out[w++] = 69; out[w++] = 89; out[w++] = 93;
       last = ks[ki + 1]; ki += 2;
     }
+    ensure(ls - last + 7);
     if (ls > last) { buf.copy(out, w, last, ls); w += ls - last; }
     out[w++] = 91; out[w++] = 69; out[w++] = 77; out[w++] = 65;
     out[w++] = 73; out[w++] = 76; out[w++] = 93;
     last = end; pos = end; bound = end;
   }
   while (ki < ks.length) {
+    ensure(ks[ki] - last + 5);
     if (ks[ki] > last) { buf.copy(out, w, last, ks[ki]); w += ks[ki] - last; }
     out[w++] = 91; out[w++] = 75; out[w++] = 69; out[w++] = 89; out[w++] = 93;
     last = ks[ki + 1]; ki += 2;
   }
+  ensure(len - last);
   if (len > last) { buf.copy(out, w, last, len); w += len - last; }
 
   // Pass 3: /\b\d{4}(?:[- ]?\d{4}){3}\b/g -> [CARD], compacted in place
